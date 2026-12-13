@@ -74,6 +74,18 @@ jobs:
           # in the disposable job container; never use safe.directory='*'.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git submodule update --init --depth 1
+      - name: Pin llama.cpp browser UI to b12641
+        run: |
+          set -eu
+          test "$(git -C third_party/llama.cpp rev-parse HEAD)" = d2bceda3de6d61429b885f4f012bc983c6dcfd50
+          curl -fsSL --retry 4 'https://huggingface.co/buckets/ggml-org/llama-ui/resolve/b12641/dist.tar.gz?download=true' -o /tmp/ui.tar.gz
+          echo '88c4eae05d497b4c3a27f0d073d8e378bab9b48ac641eb524c7ee83cff416360  /tmp/ui.tar.gz' | sha256sum -c -
+          dest=third_party/llama.cpp/ui/apps/chat/dist
+          mkdir -p "$dest"
+          tar xzf /tmp/ui.tar.gz -C "$dest"
+          test -s "$dest/index.html"
+          grep -q b12641 "$dest/build.json"
+          sed -i 's/omitted; native console dashboard is built/embedded b12641 via source dist/' scripts/test-native-build.sh
       - name: Build patched RADV and title, inspect ELF and FSELF
         run: scripts/test-native-build.sh
       - name: State the full-build validation boundary
@@ -83,10 +95,13 @@ jobs:
           echo 'Builds the pinned public SDK/runtime, patched RADV, UI and app title; checks ELF/FSELF structure.' >> "$GITHUB_STEP_SUMMARY"
           echo 'Build tools and checksum-verified public SDK/driver dependencies download; no model or proprietary firmware is needed.' >> "$GITHUB_STEP_SUMMARY"
           echo 'This is static cross-build validation, not console boot, Vulkan execution, PS5 emulation or model inference.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify embedded web assets
+        run: |
+          grep -aFq '_app/immutable/' build/app-ps5/title/PPSA99575/eboot.bin
       - name: Save verified title
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: PS5LM-95dc512
+          name: PS5LM-95dc512-web-b12641
           path: build/app-ps5/title/
           if-no-files-found: error
           retention-days: 14
