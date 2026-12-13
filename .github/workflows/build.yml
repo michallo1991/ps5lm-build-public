@@ -86,6 +86,85 @@ jobs:
           test -s "$dest/index.html"
           grep -q b12641 "$dest/build.json"
           sed -i 's/omitted; native console dashboard is built/embedded b12641 via source dist/' scripts/test-native-build.sh
+      - name: Test and install local Qwen4 streaming profile
+        run: |
+          set -eu
+          cd ps5/app
+          cat > library_plan.inc <<'CPP'
+          static Plan library_plan(const ModelInfo & m, double budget, uint32_t cap, const char * kv,
+                                   uint32_t ub, const char * disk, uint32_t disk_mib, const char * dir) {
+              const std::string suffix = "-00001-of-00002.gguf";
+              if (m.ok && m.arch == "qwen4exp" && m.path.size() >= suffix.size() &&
+                  m.path.compare(m.path.size()-suffix.size(), suffix.size(), suffix) == 0) {
+                  Plan p;
+                  const auto second = m.path.substr(0, m.path.size()-suffix.size()) + "-00002-of-00002.gguf";
+                  struct stat st{};
+                  if (stat(second.c_str(), &st) || st.st_size <= 0) {
+                      p.why = "Missing GGUF part 2 of 2";
+                      return p;
+                  }
+                  if (m.file_name == "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf") {
+                      if (m.file_bytes != 11876524128ULL || st.st_size != 11520258240LL) {
+                          p.why = "Check UD-IQ2_XXS GGUF part sizes";
+                          return p;
+                      }
+                      if (budget < 11.0) {
+                          p.why = "Stream profile needs 11 GiB free before load";
+                          return p;
+                      }
+                      p.ctx = std::min<uint32_t>(cap ? cap : 32768, 32768);
+                      p.kv_type = "q4_0";
+                      p.ubatch = 4;
+                      p.why = "MoE stream, " + std::to_string(p.ctx/1024) + "k context, q4_0, 6 GiB expert cache";
+                      p.args = {"-m",m.path,"-ngl","999","-fit","off","-lm","none","-c",std::to_string(p.ctx),
+                                "-fa","on","-ctk",p.kv_type,"-ctv",p.kv_type,"-b","256","-ub","4","-np","1",
+                                "-ctxcp","1","-cram","0","--moe-stream","--moe-cache-mib","6144",
+                                "--host","0.0.0.0","--port","8081"};
+                      p.fits = true;
+                      return p;
+                  }
+              }
+              return plan_model(m,budget,cap,kv,ub,disk,disk_mib,dir);
+          }
+          CPP
+          cat > stream_test.cpp <<'CPP'
+          #include "model_plan.hpp"
+          #include <sys/stat.h>
+          #include <cassert>
+          #include <algorithm>
+          #include <unistd.h>
+          #include <cstdio>
+          using namespace ps5lm;
+          #include "library_plan.inc"
+          int main() {
+              ModelInfo m;
+              m.ok=true; m.arch="qwen4exp";
+              m.file_name="Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf";
+              m.path="/tmp/"+m.file_name; m.file_bytes=11876524128ULL;
+              const char *part="/tmp/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf";
+              auto plan=[&](uint32_t cap){return library_plan(m,11.8,cap,nullptr,0,"off",0,"");};
+              assert(!plan(131072).fits);
+              FILE *f=fopen(part,"wb"); assert(f); fclose(f);
+              assert(truncate(part,42)==0); assert(!plan(131072).fits);
+              assert(truncate(part,11520258240LL)==0);
+              for (int i=0;i<2;++i) {
+                  auto p=plan(131072);
+                  assert(p.fits && p.ctx==32768 && p.kv_type=="q4_0");
+                  assert(std::find(p.args.begin(),p.args.end(),"--moe-stream")!=p.args.end());
+                  assert(plan(8192).ctx==8192);
+                  ModelInfo other=m; other.arch="qwen35";
+                  assert(library_plan(other,11.8,8192,nullptr,0,"off",0,"").args==
+                         plan_model(other,11.8,8192,nullptr,0,"off",0,"").args);
+              }
+              unlink(part);
+          }
+          CPP
+          c++ -std=c++17 -O1 stream_test.cpp model_plan.cpp -o /tmp/stream_test
+          /tmp/stream_test
+          rm stream_test.cpp
+          sed -i '/^    static std::vector<ModelRow> plan_rows/i #include "library_plan.inc"' main.cpp
+          sed -i 's/const Plan p = plan_model(m, budget_gib,/const Plan p = library_plan(m, budget_gib,/g' main.cpp
+          test "$(grep -c 'const Plan p = library_plan' main.cpp)" = 2
       - name: Build patched RADV and title, inspect ELF and FSELF
         run: scripts/test-native-build.sh
       - name: State the full-build validation boundary
@@ -97,11 +176,12 @@ jobs:
           echo 'This is static cross-build validation, not console boot, Vulkan execution, PS5 emulation or model inference.' >> "$GITHUB_STEP_SUMMARY"
       - name: Verify embedded web assets
         run: |
+          grep -aFq 'MoE stream, ' build/app-ps5/title/PPSA99575/eboot.bin
           grep -aFq '_app/immutable/' build/app-ps5/title/PPSA99575/eboot.bin
       - name: Save verified title
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: PS5LM-95dc512-web-b12641
+          name: PS5LM-95dc512-web-stream-32768
           path: build/app-ps5/title/
           if-no-files-found: error
           retention-days: 14
