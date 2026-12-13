@@ -177,6 +177,25 @@ jobs:
           set -eu
           cd ps5/app
           cat > library_plan.inc <<'CPP'
+          // Exact GGUF byte sizes from the official ISTA-DASLab LFS pointers
+          // (BF16/Q8_0) and our existing UD IQ4_NL shard.
+          static const char * gsq_ple_type(uint64_t bytes) {
+              switch (bytes) {
+                  case 40960917696ULL: return "BF16";
+                  case 21760487616ULL: return "Q8_0";
+                  case 11520258240ULL: return "IQ4_NL";
+                  default: return nullptr;
+              }
+          }
+          static bool gsq_ple_magic(const std::string & path) {
+              auto * f = std::fopen(path.c_str(), "rb");
+              if (!f) return false;
+              char magic[4]{};
+              const bool ok = std::fread(magic, 1, sizeof(magic), f) == sizeof(magic) &&
+                              magic[0] == 'G' && magic[1] == 'G' && magic[2] == 'U' && magic[3] == 'F';
+              std::fclose(f);
+              return ok;
+          }
           static Plan library_plan(const ModelInfo & m, double budget, uint32_t cap, const char * kv,
                                    uint32_t ub, const char * disk, uint32_t disk_mib, const char * dir) {
               const std::string suffix = "-00001-of-00002.gguf";
@@ -185,15 +204,25 @@ jobs:
                   Plan p;
                   const auto second = m.path.substr(0, m.path.size()-suffix.size()) + "-00002-of-00002.gguf";
                   struct stat st{};
-                  if (stat(second.c_str(), &st) || st.st_size <= 0) {
+                  if (stat(second.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
                       p.why = "Missing GGUF part 2 of 2";
                       return p;
                   }
                   const bool ad = m.file_name == "Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf";
                   const bool gsq = m.file_name == "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
                   if (gsq || ad || m.file_name == "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf") {
-                      if (m.file_bytes != (gsq ? 15537914144ULL : ad ? 11619170592ULL : 11876524128ULL) || st.st_size != 11520258240LL) {
-                          p.why = "Check supported GGUF part sizes (IQ4_NL PLE required)";
+                      if (m.file_bytes != (gsq ? 15537914144ULL : ad ? 11619170592ULL : 11876524128ULL)) {
+                          p.why = "Check GGUF part 1 size";
+                          return p;
+                      }
+                      const char * ple = gsq ? gsq_ple_type((uint64_t) st.st_size) : "IQ4_NL";
+                      if (!ple || (!gsq && st.st_size != 11520258240LL)) {
+                          p.why = gsq ? "GSQ: expected BF16, Q8_0 or IQ4_NL PLE shard" :
+                                        "IQ2: expected IQ4_NL PLE shard";
+                          return p;
+                      }
+                      if (gsq && !gsq_ple_magic(second)) {
+                          p.why = "GSQ: invalid GGUF header in PLE shard";
                           return p;
                       }
                       if (budget < 11.0) {
@@ -213,7 +242,8 @@ jobs:
                           p.ctx = std::min<uint32_t>(cap ? cap : 65536, 65536);
                           p.kv_type = "q4_0";
                           p.ubatch = 128;
-                          p.why = "MoE stream, GSQ IQ3_XXS experimental, " + std::to_string(p.ctx/1024) + "k context, 6 GiB expert cache";
+                          p.why = std::string("MoE stream, GSQ IQ3_XXS experimental, PLE ") + ple +
+                                  ", " + std::to_string(p.ctx/1024) + "k context, 6 GiB expert cache";
                           p.args = {"-m",m.path,"-ngl","999","-fit","off","-lm","none","-lzm","off",
                                     "-c",std::to_string(p.ctx),"-fa","on","-ctk","q4_0","-ctv","q4_0",
                                     "-b","256","-ub","128","-np","1","-ctxcp","1","-cram","0",
@@ -271,15 +301,39 @@ jobs:
               m.path="/tmp/"+m.file_name; m.file_bytes=15537914144ULL;
               assert(!plan(65536).fits);
               part="/tmp/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf";
+              // Sparse files: planner-only checks, not actual weights or inference.
               f=fopen(part,"wb"); assert(f); fclose(f);
               assert(truncate(part,42)==0); assert(!plan(65536).fits);
-              assert(truncate(part,11520258240LL)==0);
-              auto gsq=plan(65536);
-              assert(gsq.fits && gsq.ctx==65536 && gsq.ubatch==128);
-              assert(plan(32768).ctx==32768);
-              assert(std::find(gsq.args.begin(),gsq.args.end(),"draft-mtp")!=gsq.args.end());
-              assert(!library_plan(m,10.9,65536,nullptr,0,"off",0,"").fits);
-              --m.file_bytes; assert(!plan(65536).fits);
+              assert(truncate(part,40960917696LL)==0);
+              assert(!plan(65536).fits); // exact size alone is insufficient
+              f=fopen(part,"r+b"); assert(f);
+              assert(fwrite("GGUF",1,4,f)==4); assert(fclose(f)==0);
+              const long long ple_sizes[] = {11520258240LL,21760487616LL,40960917696LL};
+              const char * ple_names[] = {"IQ4_NL","Q8_0","BF16"};
+              std::vector<std::string> reference_args;
+              for (int i=0;i<3;++i) {
+                  assert(truncate(part,ple_sizes[i]-1)==0); assert(!plan(65536).fits);
+                  assert(truncate(part,ple_sizes[i]+1)==0); assert(!plan(65536).fits);
+                  assert(truncate(part,ple_sizes[i])==0);
+                  auto gsq=plan(65536);
+                  assert(gsq.fits && gsq.ctx==65536 && gsq.ubatch==128);
+                  assert(gsq.why.find(std::string("PLE ")+ple_names[i])!=std::string::npos);
+                  assert(plan(32768).ctx==32768);
+                  assert(std::find(gsq.args.begin(),gsq.args.end(),"draft-mtp")!=gsq.args.end());
+                  assert(std::find(gsq.args.begin(),gsq.args.end(),"--moe-stream")!=gsq.args.end());
+                  if (i==0) reference_args=gsq.args;
+                  else assert(gsq.args==reference_args); // same streamed-memory profile
+                  assert(!library_plan(m,10.9,65536,nullptr,0,"off",0,"").fits);
+                  --m.file_bytes; assert(!plan(65536).fits); ++m.file_bytes;
+              }
+              unlink(part);
+              m.file_name="Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf";
+              m.path="/tmp/"+m.file_name; m.file_bytes=11876524128ULL;
+              part="/tmp/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf";
+              f=fopen(part,"wb"); assert(f); fclose(f);
+              assert(truncate(part,40960917696LL)==0); assert(!plan(65536).fits);
+              assert(truncate(part,21760487616LL)==0); assert(!plan(65536).fits);
+              assert(truncate(part,11520258240LL)==0); assert(plan(65536).fits);
               unlink(part);
           }
           CPP
@@ -307,7 +361,7 @@ jobs:
       - name: Save verified title
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: PS5LM-95dc512-GSQ-IQ3-experimental
+          name: PS5LM-95dc512-GSQ-IQ3-PLE-BF16-Q8
           path: build/app-ps5/title/
           if-no-files-found: error
           retention-days: 14
